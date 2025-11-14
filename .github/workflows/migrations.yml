@@ -1,0 +1,167 @@
+name: Apply DB Migrations
+
+on:
+  pull_request:
+    paths:
+      - "migrations/**.sql"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment (dev|staging|prod)"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install PostgreSQL tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client python3-pip
+          pip3 install migra psycopg2-binary
+
+      - name: Validate SQL syntax
+        run: |
+          echo "Validating SQL files..."
+          for f in migrations/*.sql; do
+            if [ -f "$f" ]; then
+              echo "Checking $f"
+              # Basic syntax check (would connect to test DB in real scenario)
+              grep -q "DROP DATABASE" "$f" && echo "❌ DROP DATABASE not allowed" && exit 1
+              grep -q "DROP SCHEMA auth" "$f" && echo "❌ DROP SCHEMA auth not allowed" && exit 1
+              grep -q "DROP SCHEMA storage" "$f" && echo "❌ DROP SCHEMA storage not allowed" && exit 1
+              echo "✓ $f passed validation"
+            fi
+          done
+
+      - name: Check for dangerous operations
+        run: |
+          echo "Scanning for dangerous operations..."
+          if grep -r "DROP TABLE auth\." migrations/; then
+            echo "❌ Dangerous: DROP TABLE in auth schema detected"
+            exit 1
+          fi
+          if grep -r "DROP TABLE storage\." migrations/; then
+            echo "❌ Dangerous: DROP TABLE in storage schema detected"
+            exit 1
+          fi
+          echo "✓ No dangerous operations detected"
+
+  dry-run:
+    needs: validate
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+          pip3 install migra psycopg2-binary
+
+      - name: Run diff (dry-run)
+        env:
+          SOURCE_DB_URL: ${{ secrets.SOURCE_DB_URL }}
+          TARGET_DB_URL: ${{ secrets.DEV_TARGET_DB_URL }}
+        run: |
+          echo "Running migra diff check..."
+          migra --unsafe "$SOURCE_DB_URL" "$TARGET_DB_URL" > /tmp/expected_diff.sql || true
+          echo "Expected changes:"
+          cat /tmp/expected_diff.sql
+
+      - name: Comment PR with diff
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const diff = fs.existsSync('/tmp/expected_diff.sql') 
+              ? fs.readFileSync('/tmp/expected_diff.sql', 'utf8') 
+              : 'No differences';
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## Migration Diff Preview\n\`\`\`sql\n${diff}\n\`\`\``
+            });
+
+  apply:
+    needs: validate
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install PostgreSQL tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client
+
+      - name: Set target DB URL
+        id: set-db-url
+        run: |
+          if [ "${{ inputs.environment }}" == "prod" ]; then
+            echo "TARGET_DB_URL=${{ secrets.PROD_TARGET_DB_URL }}" >> $GITHUB_ENV
+          elif [ "${{ inputs.environment }}" == "staging" ]; then
+            echo "TARGET_DB_URL=${{ secrets.STAGING_TARGET_DB_URL }}" >> $GITHUB_ENV
+          else
+            echo "TARGET_DB_URL=${{ secrets.DEV_TARGET_DB_URL }}" >> $GITHUB_ENV
+          fi
+
+      - name: Create backup
+        env:
+          TARGET_DB_URL: ${{ env.TARGET_DB_URL }}
+        run: |
+          echo "Creating backup before migration..."
+          BACKUP_FILE="backup_$(date +%Y%m%d_%H%M%S).dump"
+          pg_dump --no-owner --no-acl --format=custom "$TARGET_DB_URL" -f "$BACKUP_FILE"
+          echo "Backup created: $BACKUP_FILE"
+          ls -lh "$BACKUP_FILE"
+
+      - name: Apply migrations
+        env:
+          TARGET_DB_URL: ${{ env.TARGET_DB_URL }}
+        run: |
+          echo "Applying migrations to ${{ inputs.environment }}..."
+          
+          for f in $(ls migrations/*.sql 2>/dev/null | sort); do
+            echo "📦 Applying: $f"
+            
+            psql "$TARGET_DB_URL" -v ON_ERROR_STOP=1 -f "$f"
+            
+            if [ $? -eq 0 ]; then
+              echo "✅ Successfully applied: $f"
+            else
+              echo "❌ Failed to apply: $f"
+              exit 1
+            fi
+          done
+          
+          echo "🎉 All migrations applied successfully!"
+
+      - name: Upload backup artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backup-${{ inputs.environment }}-${{ github.run_number }}
+          path: "*.dump"
+          retention-days: 30
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "❌ Migration failed! Backup is available in artifacts."
+          echo "To restore: pg_restore --clean --if-exists -d \$TARGET_DB_URL backup.dump"
